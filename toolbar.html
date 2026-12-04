@@ -9,8 +9,9 @@
   in the window's top strip, above the Helix web app (which lives in a separate
   WebContentsView below it). That keeps the macOS traffic lights off the page,
   gives the window a real drag handle, and hosts the browser-ish controls a
-  chromeless window otherwise lacks: back, forward, refresh, copy link and
-  "Send feedback". Talks to main.js only through toolbar-preload.js.
+  chromeless window otherwise lacks: back, forward, refresh, the tab strip,
+  new tab, copy link and "Send feedback". Talks to main.js only through
+  toolbar-preload.js.
 -->
 <style>
   :root {
@@ -20,6 +21,8 @@
     --hover: rgba(255, 255, 255, 0.08);
     --press: rgba(255, 255, 255, 0.13);
     --line: rgba(255, 255, 255, 0.07);
+    --tab: rgba(255, 255, 255, 0.035);
+    --tab-active: rgba(255, 255, 255, 0.1);
     --ok: #34d399;
   }
   :root.light {
@@ -28,6 +31,8 @@
     --hover: rgba(0, 0, 0, 0.06);
     --press: rgba(0, 0, 0, 0.1);
     --line: rgba(0, 0, 0, 0.08);
+    --tab: rgba(0, 0, 0, 0.03);
+    --tab-active: rgba(0, 0, 0, 0.075);
     --ok: #059669;
   }
   * { box-sizing: border-box; }
@@ -136,6 +141,86 @@
   .find .none { color: #f87171; }
   .find button { height: 24px; min-width: 24px; padding: 0 4px; }
   .find button svg { width: 14px; height: 14px; }
+  /* Tab strip: hidden while there is one tab (the bar then shows the page
+     title, as before); from two tabs on it fills the middle of the bar. */
+  .tabs {
+    display: none;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 40px;
+    align-items: center;
+    gap: 3px;
+    margin: 0 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .has-tabs .tabs { display: flex; }
+  .has-tabs .title { display: none; }
+  .has-tabs .spacer { display: none; }
+  .tab {
+    -webkit-app-region: no-drag;
+    position: relative;
+    flex: 1 1 0;
+    min-width: 48px;
+    max-width: 210px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 3px 0 10px;
+    border-radius: 7px;
+    background: var(--tab);
+    color: var(--mute);
+    container-type: inline-size;
+    transition: background-color 120ms, color 120ms;
+  }
+  .tab:hover { background: var(--hover); color: var(--fg); }
+  .tab.active { background: var(--tab-active); color: var(--fg); box-shadow: inset 0 0 0 1px var(--line); }
+  .tab .label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    font-weight: 500;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  }
+  .tab .ind { display: none; flex: none; width: 12px; height: 12px; color: var(--mute); }
+  .tab .ind svg { width: 12px; height: 12px; }
+  .tab.loading .ind.spin, .tab.audible:not(.loading) .ind.sound { display: block; }
+  .tab .ind.spin {
+    border-radius: 50%;
+    border: 1.5px solid var(--line);
+    border-top-color: var(--fg);
+    width: 11px;
+    height: 11px;
+    animation: spin 0.8s linear infinite;
+  }
+  .tab .ind.sound { color: var(--ok); }
+  .tab .close {
+    flex: none;
+    height: 20px;
+    min-width: 20px;
+    width: 20px;
+    padding: 0;
+    border-radius: 5px;
+    opacity: 0;
+  }
+  .tab .close svg { width: 12px; height: 12px; }
+  .tab:hover .close, .tab.active .close { opacity: 1; }
+  .tab .close:hover { background: var(--press) !important; }
+  /* Narrow tabs keep the title; only the tab on screen keeps its close. */
+  @container (max-width: 70px) {
+    .label { -webkit-mask-image: none; text-overflow: clip; }
+    .tab:not(.active) .close { display: none; }
+  }
+  .tabs.dragging .tab:not(.dragged) { transition: transform 150ms ease; }
+  .tab.dragged { z-index: 1; background: var(--tab-active); color: var(--fg); }
+  .tabs.settling .tab { transition: none !important; }
+  /* With tabs showing, find in page sits beside the strip instead of over it. */
+  .has-tabs .find { position: static; transform: none; margin-right: 6px; flex: none; }
+  .has-tabs .find input { width: 150px; }
   @media (max-width: 640px) { .title { display: none; } }
 </style>
 </head>
@@ -153,6 +238,7 @@
       </button>
     </div>
     <div class="title" id="title"></div>
+    <div class="tabs" id="tabs" role="tablist" aria-label="Tabs"></div>
     <div class="find" role="search">
       <svg class="lead" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
       <input id="find-input" type="text" placeholder="Find on page" spellcheck="false" autocomplete="off" aria-label="Find on page" />
@@ -169,6 +255,9 @@
     </div>
     <div class="spacer"></div>
     <div class="group">
+      <button id="newtab" title="New tab" aria-label="New tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+      </button>
       <button id="copy" title="Copy page link" aria-label="Copy page link">
         <svg id="copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" x2="16" y1="12" y2="12"/></svg>
         <svg id="copied-icon" class="off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>

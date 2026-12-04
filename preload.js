@@ -4,6 +4,23 @@
 // Nothing here exposes Node or the filesystem to page code.
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Whether this page is the tab on screen. main.js answers once up front and
+// then sends every change; the page hears about it as a 'helix:tab-change'
+// event on window.
+let tabActive = true;
+try {
+  const state = ipcRenderer.sendSync('tab:get-state');
+  tabActive = !(state && state.active === false);
+} catch {
+  /* not a tab: treat as on screen */
+}
+ipcRenderer.on('tab:state', (_e, state) => {
+  const next = !(state && state.active === false);
+  if (next === tabActive) return;
+  tabActive = next;
+  window.dispatchEvent(new Event('helix:tab-change'));
+});
+
 contextBridge.exposeInMainWorld('helix', {
   isDesktop: true,
   platform: process.platform,
@@ -16,6 +33,15 @@ contextBridge.exposeInMainWorld('helix', {
   // options button.
   toolbar: true,
   // Bring the window to the front (v1.0.7+), e.g. when a notification is
-  // clicked while Helix is in the background or minimized.
+  // clicked while Helix is in the background or minimized. The tab that asks
+  // comes to the front with it (v1.1.0+).
   focus: () => ipcRenderer.send('helix:focus'),
+  // Tabs (v1.1.0+). Every tab runs its own copy of the web app, so anything
+  // that should happen once per app (OS notifications, the softphone) checks
+  // these. isActive(): this tab is the one on screen. show(): bring this tab
+  // up without taking focus from another app (an incoming call).
+  tabs: {
+    isActive: () => tabActive,
+    show: () => ipcRenderer.send('tab:show'),
+  },
 });

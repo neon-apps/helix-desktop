@@ -9,8 +9,14 @@ It loads `https://helix.neonapps.co` in a native window and adds:
   driven explicitly by the web app via `window.helix.setBadge(n)`)
 - A native **top bar** (macOS traffic lights sit in it, not over the page) with
   back, forward, refresh, copy page link and Send feedback
+- **Tabs**: Cmd/Ctrl+T, Cmd/Ctrl+W, Shift+Cmd/Ctrl+T to reopen, Ctrl+Tab and
+  Cmd/Ctrl+1..9 to switch, drag to reorder, right-click a tab for more. Helix
+  links that open a new window (Cmd/middle click, target=_blank) open as tabs,
+  and the open tabs come back on the next launch. The web app reads
+  `window.helix.tabs` so only the tab on screen sends OS notifications and only
+  one tab holds the softphone line (`components/phone/softphone-channel.ts`)
 - **Right-click menu** (copy/paste, spelling suggestions, link and image actions)
-- **Find in page** (Cmd/Ctrl+F, in the top bar)
+- **Find in page** (Shift+Cmd/Ctrl+F, in the top bar; Cmd/Ctrl+F opens Helix search)
 - An **offline screen** that reconnects by itself
 - **helix:// links** (helix://tasks/123 opens that page in the app)
 - Real OS **notifications**
@@ -32,6 +38,7 @@ downloadable by the Helix `/download` page.
 npm install
 npm start                 # loads production https://helix.neonapps.co
 npm run dev               # loads http://localhost:3000 instead
+HELIX_USER_DATA=/tmp/helix-dev npm start   # separate profile, so it runs next to an installed Helix
 ```
 
 ## Build installers locally (no publish)

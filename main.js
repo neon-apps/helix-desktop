@@ -19,6 +19,12 @@ const fs = require('fs');
 const HELIX_URL = process.env.HELIX_URL || 'https://helix.neonapps.co';
 const HELIX_HOST = new URL(HELIX_URL).host;
 
+// Development only: a separate profile (cookies, saved tabs, single-instance
+// lock), so a dev run never talks to an installed Helix that is already open.
+if (process.env.HELIX_USER_DATA) app.setPath('userData', process.env.HELIX_USER_DATA);
+
+const isMac = process.platform === 'darwin';
+
 // Custom URL scheme: helix://tasks/123 opens https://helix.neonapps.co/tasks/123
 // in this app. The web app sends people here from a normal browser tab when
 // they turn on "Open Helix links in the desktop app" (see /download).
@@ -49,12 +55,22 @@ let pendingDeepLink = null;
 function openDeepLink(link) {
   const url = deepLinkToUrl(link);
   if (!url) return;
-  if (!mainWindow || !pageView) {
+  if (!mainWindow) {
     pendingDeepLink = url;
+    // macOS keeps running with no window; a link should bring one back.
+    if (app.isReady()) createWindow();
     return;
   }
   focusMainWindow();
-  pageView.webContents.loadURL(url);
+  // A link to a page that is already open goes to that tab.
+  const existing = tabs.find((t) => sameUrl(tabUrl(t), url));
+  if (existing) activateTab(existing.id);
+  else openTab(url);
+}
+
+function sameUrl(a, b) {
+  const norm = (u) => String(u || '').replace(/#.*$/, '').replace(/\/+$/, '');
+  return norm(a) === norm(b);
 }
 
 function focusMainWindow() {
@@ -62,7 +78,8 @@ function focusMainWindow() {
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
-  if (pageView) pageView.webContents.focus();
+  const wc = activeWC();
+  if (wc) wc.focus();
 }
 
 // Where we remember window bounds between launches.
@@ -86,17 +103,23 @@ function saveWindowState(win) {
 }
 
 let mainWindow = null;
-// The Helix web app. It lives in its own view below the top bar, so the
-// window's own webContents only ever shows toolbar.html.
-let pageView = null;
 
 // Height of the native top bar (toolbar.html). The macOS traffic lights are
 // centred inside it via trafficLightPosition.
 const TOOLBAR_HEIGHT = 40;
+const PAGE_BG = '#0b0b0f';
+
+function pageWebPreferences() {
+  return {
+    preload: path.join(__dirname, 'preload.js'),
+    contextIsolation: true,
+    nodeIntegration: false,
+    spellcheck: true,
+  };
+}
 
 function createWindow() {
   const state = readWindowState();
-  const isMac = process.platform === 'darwin';
 
   mainWindow = new BrowserWindow({
     width: state.width,
@@ -105,7 +128,7 @@ function createWindow() {
     y: state.y,
     minWidth: 480,
     minHeight: 600,
-    backgroundColor: '#0b0b0f',
+    backgroundColor: PAGE_BG,
     title: 'Helix',
     // macOS takes the Dock icon from the app bundle; this is the window/taskbar
     // icon on Windows and Linux, so it uses the edge-to-edge tile.
@@ -122,77 +145,541 @@ function createWindow() {
       sandbox: true,
     },
   });
-  mainWindow.loadFile(path.join(__dirname, 'toolbar.html'), { query: { platform: process.platform } });
+  const win = mainWindow;
+  win.loadFile(path.join(__dirname, 'toolbar.html'), { query: { platform: process.platform } });
   // The window title follows the Helix page, not toolbar.html.
-  mainWindow.on('page-title-updated', (e) => e.preventDefault());
+  win.on('page-title-updated', (e) => e.preventDefault());
+  win.webContents.on('before-input-event', handleTabShortcut);
 
-  pageView = new WebContentsView({
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      spellcheck: true,
-    },
-  });
-  pageView.setBackgroundColor('#0b0b0f');
-  mainWindow.contentView.addChildView(pageView);
-  layoutPage();
-  mainWindow.on('resize', layoutPage);
+  win.on('resize', layoutViews);
   ['enter-full-screen', 'leave-full-screen'].forEach((evt) =>
-    mainWindow.on(evt, () => { layoutPage(); pushToolbarState(); })
+    win.on(evt, () => { layoutViews(); pushToolbarState(); })
   );
-
-  const page = pageView.webContents;
-  const startLink = pendingDeepLink || deepLinkFromArgv(process.argv);
-  pendingDeepLink = null;
-  page.loadURL(startLink || HELIX_URL);
-  page.once('did-finish-load', () => page.focus());
 
   // Persist size/position.
-  ['resize', 'move', 'close'].forEach((evt) =>
-    mainWindow.on(evt, () => saveWindowState(mainWindow))
-  );
+  ['resize', 'move', 'close'].forEach((evt) => win.on(evt, () => saveWindowState(win)));
 
-  // Open target=_blank and any off-Helix navigation in the user's real browser
-  // instead of trapping it inside the app window.
-  page.setWindowOpenHandler(({ url }) => {
-    if (isExternal(url)) {
+  // Mouse back/forward buttons (Windows/Linux) and three-finger swipes (macOS).
+  win.on('app-command', (_e, cmd) => {
+    if (cmd === 'browser-backward') runAction('back');
+    if (cmd === 'browser-forward') runAction('forward');
+  });
+  win.on('swipe', (_e, dir) => {
+    if (dir === 'left') runAction('back');
+    if (dir === 'right') runAction('forward');
+  });
+
+  win.on('close', () => {
+    saveTabsNow();
+    windowClosing = true;
+  });
+  win.on('closed', () => {
+    stopOfflineRetry();
+    // The pages live in views, which the window does not tear down for us:
+    // close them, or a closed window would keep a page (and its softphone)
+    // running unseen.
+    for (const tab of tabs) {
+      const wc = tabWC(tab);
+      if (wc) wc.close();
+    }
+    if (offlineView && !offlineView.webContents.isDestroyed()) offlineView.webContents.close();
+    offlineView = null;
+    offlineAttached = false;
+    attachedView = null;
+    tabs = [];
+    activeTabId = null;
+    mainWindow = null;
+    windowClosing = false;
+  });
+
+  restoreTabs();
+}
+
+// ---- Tabs ---------------------------------------------------------------------
+// Every tab is its own WebContentsView running its own Helix page. Only the
+// active tab's view is in the window; the others keep running in the
+// background, like background tabs in a browser. Tabs restored from the last
+// session hold just a URL and a title until they are first shown.
+
+let tabs = []; // in display order
+let activeTabId = null;
+let nextTabId = 1;
+let attachedView = null;
+let windowClosing = false;
+// Recently closed tabs, newest last, for Reopen Closed Tab.
+const closedTabs = [];
+const MAX_CLOSED_TABS = 25;
+
+function makeTab({ url, title, openerId } = {}) {
+  return {
+    id: nextTabId++,
+    url: url || HELIX_URL,
+    title: title || '',
+    openerId: openerId || null,
+    view: null,
+    wcId: null,
+    closing: false,
+    offline: false,
+    failedUrl: null,
+    audible: false,
+    badge: 0,
+    sentActive: null,
+  };
+}
+
+function tabById(id) {
+  return tabs.find((t) => t.id === id) || null;
+}
+
+function activeTab() {
+  return tabById(activeTabId);
+}
+
+/** The tab's live webContents, or null (not loaded yet, or gone). */
+function tabWC(tab) {
+  if (!tab || !tab.view) return null;
+  const wc = tab.view.webContents;
+  return wc && !wc.isDestroyed() ? wc : null;
+}
+
+function activeWC() {
+  return tabWC(activeTab());
+}
+
+function tabForSender(sender) {
+  if (!sender) return null;
+  return tabs.find((t) => t.wcId === sender.id) || null;
+}
+
+/** The page's real address, even while the offline screen is up. */
+function tabUrl(tab) {
+  if (!tab) return HELIX_URL;
+  if (tab.offline && tab.failedUrl) return tab.failedUrl;
+  const wc = tabWC(tab);
+  const live = wc ? wc.getURL() : '';
+  if (/^https?:/.test(live)) return live;
+  return tab.url || HELIX_URL;
+}
+
+function currentPageUrl() {
+  return tabUrl(activeTab());
+}
+
+/**
+ * Give a tab its page. `adopt` is the options Electron hands to a
+ * setWindowOpenHandler createWindow callback: the page then keeps its
+ * window.open() handle (and loads its URL itself).
+ */
+function createTabView(tab, adopt) {
+  const view = adopt
+    ? new WebContentsView({ webContents: adopt.webContents, webPreferences: adopt.webPreferences })
+    : new WebContentsView({ webPreferences: pageWebPreferences() });
+  view.setBackgroundColor(PAGE_BG);
+  tab.view = view;
+  tab.wcId = view.webContents.id;
+  wirePage(tab);
+  if (!adopt) view.webContents.loadURL(tab.url || HELIX_URL);
+  return view;
+}
+
+function ensureView(tab) {
+  return tab.view || createTabView(tab);
+}
+
+function attachView(view) {
+  if (!mainWindow || attachedView === view) return;
+  if (attachedView) {
+    attachedView.setVisible(false);
+    try { mainWindow.contentView.removeChildView(attachedView); } catch { /* already gone */ }
+  }
+  attachedView = view;
+  if (view) {
+    view.setVisible(true);
+    mainWindow.contentView.addChildView(view);
+  }
+}
+
+function layoutViews() {
+  if (!mainWindow) return;
+  const [width, height] = mainWindow.getContentSize();
+  const bounds = { x: 0, y: TOOLBAR_HEIGHT, width, height: Math.max(0, height - TOOLBAR_HEIGHT) };
+  if (attachedView) attachedView.setBounds(bounds);
+  if (offlineView && offlineAttached) offlineView.setBounds(bounds);
+}
+
+function activateTab(id, { focus = true } = {}) {
+  const tab = tabById(id);
+  if (!tab || !mainWindow) return;
+  const prev = activeTab();
+  if (prev && prev !== tab) closeFindFor(prev);
+  activeTabId = tab.id;
+  attachView(ensureView(tab));
+  syncOfflineOverlay();
+  layoutViews();
+  notifyTabStates();
+  const wc = tabWC(tab);
+  if (focus && wc) wc.focus();
+  mainWindow.setTitle(tab.offline ? 'Offline' : (wc && wc.getTitle()) || tab.title || 'Helix');
+  setBadge(tab.badge);
+  syncToolbarBackground();
+  pushToolbarState();
+  scheduleSaveTabs();
+}
+
+/** Where a tab opened from `openerId` goes: after the opener and the tabs it already opened. */
+function insertionIndexFor(openerId) {
+  const at = tabs.findIndex((t) => t.id === openerId);
+  if (at === -1) return tabs.length;
+  let i = at + 1;
+  while (i < tabs.length && tabs[i].openerId === openerId) i++;
+  return i;
+}
+
+function openTab(url, { background = false, openerId = null, index = null, title = '', adopt = null } = {}) {
+  if (!mainWindow) return null;
+  const tab = makeTab({ url, title, openerId });
+  const at = index != null ? Math.max(0, Math.min(tabs.length, index)) : openerId != null ? insertionIndexFor(openerId) : tabs.length;
+  tabs.splice(at, 0, tab);
+  if (adopt) createTabView(tab, adopt);
+  if (background) {
+    ensureView(tab);
+    notifyTabStates();
+    pushToolbarState();
+    scheduleSaveTabs();
+  } else {
+    activateTab(tab.id);
+  }
+  return tab;
+}
+
+function newTab() {
+  if (!mainWindow) {
+    // No window (macOS): bring it back. With no saved tabs that already is a
+    // single new tab; with saved ones, add the new tab to them.
+    const hadSavedTabs = readSavedTabs().tabs.length > 0;
+    createWindow();
+    if (mainWindow && hadSavedTabs) openTab(HELIX_URL);
+    return;
+  }
+  focusMainWindow();
+  openTab(HELIX_URL);
+}
+
+function closeTab(id) {
+  const tab = tabById(id);
+  if (!tab || tab.closing) return;
+  const wc = tabWC(tab);
+  if (!wc) return removeTab(tab);
+  tab.closing = true;
+  // Runs the page's beforeunload first; see 'will-prevent-unload' for pages
+  // that ask to stay (unsaved changes). 'destroyed' then removes the tab.
+  wc.close({ waitForBeforeUnload: true });
+}
+
+function closeActiveTab() {
+  if (activeTabId != null) closeTab(activeTabId);
+}
+
+function closeOtherTabs(id) {
+  tabs.filter((t) => t.id !== id).forEach((t) => closeTab(t.id));
+}
+
+function closeTabsToTheRight(id) {
+  const at = tabs.findIndex((t) => t.id === id);
+  if (at === -1) return;
+  tabs.slice(at + 1).forEach((t) => closeTab(t.id));
+}
+
+function rememberClosedTab(tab, index) {
+  const url = tabUrl(tab);
+  if (!/^https?:/.test(url)) return;
+  closedTabs.push({ url, title: tab.title, index });
+  if (closedTabs.length > MAX_CLOSED_TABS) closedTabs.shift();
+}
+
+function removeTab(tab) {
+  const index = tabs.indexOf(tab);
+  if (index === -1) return;
+  rememberClosedTab(tab, index);
+  tabs.splice(index, 1);
+  if (tab.view && attachedView === tab.view) attachView(null);
+  tab.view = null;
+  if (!tabs.some((t) => t.offline)) stopOfflineRetry();
+  if (!tabs.length) {
+    // Closing the last tab closes the window, as in a browser.
+    if (mainWindow) mainWindow.close();
+    return;
+  }
+  if (activeTabId === tab.id) {
+    activeTabId = null;
+    const next = tabs[index] || tabs[index - 1];
+    activateTab(next.id);
+  } else {
+    pushToolbarState();
+    scheduleSaveTabs();
+  }
+}
+
+function reopenClosedTab() {
+  const last = closedTabs.pop();
+  if (!last) return;
+  if (!mainWindow) {
+    createWindow();
+    if (!mainWindow) return;
+  }
+  openTab(last.url, { index: last.index, title: last.title });
+}
+
+function duplicateTab(id) {
+  const tab = tabById(id);
+  if (!tab) return;
+  const at = tabs.indexOf(tab);
+  openTab(tabUrl(tab), { index: at + 1, title: tab.title });
+}
+
+function moveTab(id, toIndex) {
+  const from = tabs.findIndex((t) => t.id === id);
+  if (from === -1) return;
+  const to = Math.max(0, Math.min(tabs.length - 1, Number(toIndex) || 0));
+  if (from === to) return pushToolbarState();
+  const [tab] = tabs.splice(from, 1);
+  tabs.splice(to, 0, tab);
+  // A tab moved by hand no longer belongs to its opener's group.
+  tab.openerId = null;
+  pushToolbarState();
+  scheduleSaveTabs();
+}
+
+function cycleTab(delta) {
+  if (tabs.length < 2) return;
+  const at = tabs.findIndex((t) => t.id === activeTabId);
+  const next = tabs[(at + delta + tabs.length) % tabs.length];
+  activateTab(next.id);
+}
+
+/** Cmd/Ctrl+1..8 picks that tab, 9 (index -1) the last one. */
+function selectTabIndex(index) {
+  const tab = index < 0 ? tabs[tabs.length - 1] : tabs[index];
+  if (tab) activateTab(tab.id);
+}
+
+// Tell each page whether it is the tab on screen (window.helix.tabs.isActive).
+function notifyTabStates() {
+  for (const tab of tabs) {
+    const wc = tabWC(tab);
+    if (!wc) continue;
+    const active = tab.id === activeTabId;
+    if (tab.sentActive === active) continue;
+    tab.sentActive = active;
+    wc.send('tab:state', { active });
+  }
+}
+
+// Keyboard shortcuts for moving between tabs. Handled here rather than as menu
+// accelerators so they work the same on every platform, whichever part of the
+// window (top bar, page, offline screen) has the keyboard.
+function handleTabShortcut(event, input) {
+  if (input.type !== 'keyDown') return;
+  const mod = isMac ? input.meta : input.control;
+  let handled = true;
+  if (input.key === 'Tab' && input.control && !input.meta && !input.alt) {
+    cycleTab(input.shift ? -1 : 1);
+  } else if (input.control && !input.meta && !input.alt && !input.shift && (input.key === 'PageDown' || input.key === 'PageUp')) {
+    cycleTab(input.key === 'PageDown' ? 1 : -1);
+  } else if (mod && !input.alt && !input.shift && /^Digit[1-9]$/.test(input.code)) {
+    const n = Number(input.code.slice(5));
+    selectTabIndex(n === 9 ? -1 : n - 1);
+  } else if (isMac && input.meta && input.alt && !input.shift && !input.control && (input.key === 'ArrowRight' || input.key === 'ArrowLeft')) {
+    cycleTab(input.key === 'ArrowRight' ? 1 : -1);
+  } else if (isMac && input.meta && input.shift && !input.alt && !input.control && (input.code === 'BracketRight' || input.code === 'BracketLeft')) {
+    cycleTab(input.code === 'BracketRight' ? 1 : -1);
+  } else {
+    handled = false;
+  }
+  if (handled) event.preventDefault();
+}
+
+// ---- Saved tabs -------------------------------------------------------------
+// The open tabs come back on the next launch (and when the window is reopened
+// from the Dock), like Slack or Notion. Background tabs load when first shown.
+const tabsFile = path.join(app.getPath('userData'), 'tabs.json');
+let saveTabsTimer = null;
+
+function snapshotTabs() {
+  const list = [];
+  let active = 0;
+  for (const tab of tabs) {
+    const url = tabUrl(tab);
+    if (!deepLinkToUrl(url)) continue;
+    if (tab.id === activeTabId) active = list.length;
+    const wc = tabWC(tab);
+    list.push({ url, title: (wc && wc.getTitle()) || tab.title || '' });
+  }
+  return { tabs: list, active };
+}
+
+function saveTabsNow() {
+  if (saveTabsTimer) clearTimeout(saveTabsTimer);
+  saveTabsTimer = null;
+  if (!mainWindow || windowClosing) return;
+  try {
+    fs.writeFileSync(tabsFile, JSON.stringify(snapshotTabs()));
+  } catch {
+    /* best-effort only */
+  }
+}
+
+function scheduleSaveTabs() {
+  if (windowClosing) return;
+  if (saveTabsTimer) clearTimeout(saveTabsTimer);
+  saveTabsTimer = setTimeout(saveTabsNow, 500);
+}
+
+function readSavedTabs() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(tabsFile, 'utf8'));
+    const list = (Array.isArray(saved.tabs) ? saved.tabs : [])
+      .map((t) => ({ url: deepLinkToUrl(t && t.url), title: typeof (t && t.title) === 'string' ? t.title : '' }))
+      .filter((t) => t.url);
+    return { tabs: list, active: Number(saved.active) || 0 };
+  } catch {
+    return { tabs: [], active: 0 };
+  }
+}
+
+function restoreTabs() {
+  const saved = readSavedTabs();
+  tabs = saved.tabs.map((t) => makeTab(t));
+  if (!tabs.length) tabs.push(makeTab({ url: HELIX_URL }));
+  let active = tabs[Math.max(0, Math.min(tabs.length - 1, saved.active))];
+
+  const startLink = pendingDeepLink || deepLinkFromArgv(process.argv);
+  pendingDeepLink = null;
+  if (startLink) {
+    active = tabs.find((t) => sameUrl(t.url, startLink)) || null;
+    if (!active) {
+      active = makeTab({ url: startLink });
+      tabs.push(active);
+    }
+  }
+  activateTab(active.id);
+  const wc = tabWC(active);
+  if (wc) wc.once('did-finish-load', () => { if (activeTabId === active.id) wc.focus(); });
+}
+
+// ---- One tab's page -----------------------------------------------------------
+function wirePage(tab) {
+  const page = tab.view.webContents;
+  const isActive = () => tab.id === activeTabId;
+
+  page.on('before-input-event', handleTabShortcut);
+
+  // Off-Helix links open in the user's real browser. Helix links that ask for
+  // a new window (target=_blank, Cmd/middle click, window.open) open as tabs.
+  page.setWindowOpenHandler(({ url, disposition, features }) => {
+    const blank = !url || url === 'about:blank';
+    if (!blank && isExternal(url)) {
       shell.openExternal(url);
       return { action: 'deny' };
     }
-    return { action: 'allow' };
+    // A sized popup (the discovery deck's notes window, the kickoff console)
+    // keeps its own small window: it talks to the page that opened it.
+    if (disposition === 'new-window' && /\b(popup|width|height)\b/i.test(features || '')) {
+      return { action: 'allow' };
+    }
+    if (!mainWindow) return { action: 'deny' };
+    return {
+      action: 'allow',
+      // The tab stays open when the tab that opened it is closed.
+      outlivesOpener: true,
+      // A child page does not inherit the preload; give it the same bridge
+      // (window.helix) as every other tab.
+      overrideBrowserWindowOptions: { webPreferences: pageWebPreferences() },
+      createWindow: (options) => {
+        const child = openTab(blank ? 'about:blank' : url, {
+          background: disposition === 'background-tab',
+          openerId: tab.id,
+          adopt: options,
+        });
+        return child.view.webContents;
+      },
+    };
   });
 
   page.on('will-navigate', (event, url) => {
-    if (isExternal(url)) {
-      event.preventDefault();
-      shell.openExternal(url);
-    }
+    if (!isExternal(url)) return;
+    event.preventDefault();
+    shell.openExternal(url);
+    // A tab opened blank for an external page has nothing left to show.
+    const nav = navHistory(page);
+    if (!/^https?:/.test(page.getURL()) && !nav.canGoBack) closeTab(tab.id);
+  });
+
+  // A page with unsaved changes asks to stay (beforeunload). Ask the person,
+  // the way a browser does, instead of silently ignoring Close or Reload.
+  page.on('will-prevent-unload', (event) => {
+    if (!mainWindow) return;
+    if (!isActive()) activateTab(tab.id);
+    const closing = tab.closing;
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'question',
+      buttons: [closing ? 'Close Tab' : 'Leave', 'Stay'],
+      defaultId: 1,
+      cancelId: 1,
+      message: closing ? 'Close this tab?' : 'Leave this page?',
+      detail: 'Changes you made may not be saved.',
+    });
+    if (choice === 0) event.preventDefault();
+    else tab.closing = false;
+  });
+
+  page.on('destroyed', () => {
+    if (windowClosing || !mainWindow) return;
+    removeTab(tab);
   });
 
   // Slack-style unread badge: if the page title carries a "(3) …" count, mirror
   // it onto the Dock / taskbar. Zero web-app changes required — but the web app
   // can also drive it explicitly via window.helix.setBadge() (see preload).
   page.on('page-title-updated', (_e, title) => {
+    tab.title = title || '';
     const match = /\((\d+)\)/.exec(title || '');
-    setBadge(match ? parseInt(match[1], 10) : 0);
-    if (mainWindow) mainWindow.setTitle(title || 'Helix');
+    tab.badge = match ? parseInt(match[1], 10) : 0;
+    if (isActive()) {
+      setBadge(tab.badge);
+      if (mainWindow) mainWindow.setTitle(tab.offline ? 'Offline' : title || 'Helix');
+    }
     pushToolbarState();
+    scheduleSaveTabs();
+  });
+
+  page.on('did-navigate', (_e, url) => {
+    if (/^https?:/.test(url)) tab.url = url;
+    pushToolbarState();
+    scheduleSaveTabs();
+  });
+  page.on('did-navigate-in-page', (_e, url, isMainFrame) => {
+    if (isMainFrame && /^https?:/.test(url)) tab.url = url;
+    pushToolbarState();
+    scheduleSaveTabs();
+    if (isActive()) syncToolbarBackground();
   });
 
   // Keep the top bar's back/forward/loading state in step with the page.
-  ['did-navigate', 'did-navigate-in-page', 'did-start-loading', 'did-stop-loading'].forEach((evt) =>
-    page.on(evt, () => pushToolbarState())
-  );
-  page.on('did-finish-load', () => syncToolbarBackground());
-  page.on('did-navigate-in-page', () => syncToolbarBackground());
+  ['did-start-loading', 'did-stop-loading'].forEach((evt) => page.on(evt, () => pushToolbarState()));
+
+  // A playing call or sound shows a speaker on its tab.
+  page.on('audio-state-changed', (e) => {
+    tab.audible = !!(e && e.audible);
+    pushToolbarState();
+  });
 
   // Find in page: report match counts to the bar's search field.
   page.on('found-in-page', (_e, result) => {
-    pushToolbarState({ findResult: { active: result.activeMatchOrdinal, matches: result.matches } });
+    if (isActive()) pushToolbarState({ findResult: { active: result.activeMatchOrdinal, matches: result.matches } });
   });
 
-  page.on('context-menu', (_e, params) => showContextMenu(params));
+  page.on('context-menu', (_e, params) => showContextMenu(tab, params));
 
   // No connection: cover the page with a friendly offline screen and keep
   // retrying, instead of Chromium's bare error page.
@@ -206,81 +693,91 @@ function createWindow() {
     // -3 is ERR_ABORTED (a navigation replaced by another one), not an outage.
     if (!isMainFrame || code === -3) return;
     loadFailed = true;
-    showOffline(url);
+    setTabOffline(tab, url);
   });
   page.on('did-finish-load', () => {
-    if (!loadFailed) hideOffline();
+    if (!loadFailed) setTabOnline(tab);
+    if (isActive()) syncToolbarBackground();
   });
-
-  // Mouse back/forward buttons (Windows/Linux) and three-finger swipes (macOS).
-  mainWindow.on('app-command', (_e, cmd) => {
-    if (cmd === 'browser-backward') runAction('back');
-    if (cmd === 'browser-forward') runAction('forward');
-  });
-  mainWindow.on('swipe', (_e, dir) => {
-    if (dir === 'left') runAction('back');
-    if (dir === 'right') runAction('forward');
-  });
-
-  mainWindow.on('closed', () => {
-    stopOfflineRetry();
-    mainWindow = null;
-    pageView = null;
-    offlineView = null;
-  });
-}
-
-function layoutPage() {
-  if (!mainWindow || !pageView) return;
-  const [width, height] = mainWindow.getContentSize();
-  const bounds = { x: 0, y: TOOLBAR_HEIGHT, width, height: Math.max(0, height - TOOLBAR_HEIGHT) };
-  pageView.setBounds(bounds);
-  if (offlineView) offlineView.setBounds(bounds);
-}
-
-function deepLinkFromArgv(argv) {
-  // Windows/Linux pass the helix:// link as a command-line argument.
-  const arg = (argv || []).find((a) => typeof a === 'string' && a.startsWith(`${PROTOCOL}://`));
-  return arg ? deepLinkToUrl(arg) : null;
 }
 
 // ---- Offline screen ---------------------------------------------------------
+// One overlay, shown over the active tab while that tab cannot load. Every
+// offline tab is retried in the background.
 let offlineView = null;
-let offlineUrl = null;
+let offlineAttached = false;
 let offlineTimer = null;
 
-function showOffline(url) {
-  if (!mainWindow || !pageView) return;
-  if (url && /^https?:/.test(url)) offlineUrl = url;
-  if (!offlineView) {
-    offlineView = new WebContentsView({
-      webPreferences: {
-        preload: path.join(__dirname, 'toolbar-preload.js'),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-    offlineView.setBackgroundColor('#0b0b0f');
-    offlineView.webContents.loadFile(path.join(__dirname, 'offline.html'));
-    mainWindow.contentView.addChildView(offlineView);
-    layoutPage();
-    pushToolbarState();
-  }
-  if (!offlineTimer) {
-    // Retry quickly once the OS reports a connection, slowly otherwise (the
-    // network can be "up" while Helix itself is unreachable).
-    let ticks = 0;
-    offlineTimer = setInterval(() => {
-      ticks += 1;
-      if (net.isOnline() || ticks % 6 === 0) retryOffline();
-    }, 5000);
-  }
+function ensureOfflineView() {
+  if (offlineView) return offlineView;
+  offlineView = new WebContentsView({
+    webPreferences: {
+      preload: path.join(__dirname, 'toolbar-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  offlineView.setBackgroundColor(PAGE_BG);
+  offlineView.webContents.on('before-input-event', handleTabShortcut);
+  offlineView.webContents.loadFile(path.join(__dirname, 'offline.html'));
+  return offlineView;
 }
 
-function retryOffline() {
-  if (!pageView) return;
-  pageView.webContents.loadURL(offlineUrl || HELIX_URL);
+function syncOfflineOverlay() {
+  if (!mainWindow) return;
+  const tab = activeTab();
+  if (tab && tab.offline) {
+    ensureOfflineView();
+    // Re-adding moves it above the tab's page.
+    mainWindow.contentView.addChildView(offlineView);
+    offlineAttached = true;
+  } else if (offlineView && offlineAttached) {
+    try { mainWindow.contentView.removeChildView(offlineView); } catch { /* already gone */ }
+    offlineAttached = false;
+  }
+  layoutViews();
+}
+
+function setTabOffline(tab, url) {
+  if (url && /^https?:/.test(url)) tab.failedUrl = url;
+  if (!tab.offline) {
+    tab.offline = true;
+    if (tab.id === activeTabId) {
+      syncOfflineOverlay();
+      if (mainWindow) mainWindow.setTitle('Offline');
+    }
+    pushToolbarState();
+  }
+  startOfflineRetry();
+}
+
+function setTabOnline(tab) {
+  if (!tab.offline) return;
+  tab.offline = false;
+  if (!tabs.some((t) => t.offline)) stopOfflineRetry();
+  if (tab.id === activeTabId) {
+    syncOfflineOverlay();
+    const wc = tabWC(tab);
+    if (wc) wc.focus();
+  }
+  pushToolbarState();
+}
+
+function retryTab(tab) {
+  const wc = tabWC(tab);
+  if (wc) wc.loadURL(tab.failedUrl || tab.url || HELIX_URL);
+}
+
+function startOfflineRetry() {
+  if (offlineTimer) return;
+  // Retry quickly once the OS reports a connection, slowly otherwise (the
+  // network can be "up" while Helix itself is unreachable).
+  let ticks = 0;
+  offlineTimer = setInterval(() => {
+    ticks += 1;
+    if (net.isOnline() || ticks % 6 === 0) tabs.filter((t) => t.offline).forEach(retryTab);
+  }, 5000);
 }
 
 function stopOfflineRetry() {
@@ -288,30 +785,12 @@ function stopOfflineRetry() {
   offlineTimer = null;
 }
 
-function hideOffline() {
-  stopOfflineRetry();
-  if (!offlineView) return;
-  if (mainWindow) mainWindow.contentView.removeChildView(offlineView);
-  offlineView.webContents.close();
-  offlineView = null;
-  pushToolbarState();
-  if (pageView) pageView.webContents.focus();
-}
-
-/** The page's real address, even while the offline screen is up. */
-function currentPageUrl() {
-  if (!pageView) return HELIX_URL;
-  const url = pageView.webContents.getURL();
-  if (/^https?:/.test(url)) return url;
-  return offlineUrl || HELIX_URL;
-}
-
-// ---- Right-click menu --------------------------------------------------------
+// ---- Right-click menus --------------------------------------------------------
 // Electron ships no context menu at all, so without this there is no
 // copy/paste on right click and the spellchecker's suggestions never show.
-function showContextMenu(params) {
-  if (!pageView || !mainWindow) return;
-  const page = pageView.webContents;
+function showContextMenu(tab, params) {
+  const page = tabWC(tab);
+  if (!page || !mainWindow) return;
   const items = [];
   const sep = () => { if (items.length && items[items.length - 1].type !== 'separator') items.push({ type: 'separator' }); };
 
@@ -329,11 +808,10 @@ function showContextMenu(params) {
 
   if (params.linkURL) {
     const helixUrl = deepLinkToUrl(params.linkURL);
-    items.push({
-      label: helixUrl ? 'Open Link in New Window' : 'Open Link in Browser',
-      click: () => (helixUrl ? openInNewWindow(helixUrl) : shell.openExternal(params.linkURL)),
-    });
-    if (helixUrl) items.push({ label: 'Open Link in Browser', click: () => shell.openExternal(params.linkURL) });
+    if (helixUrl) {
+      items.push({ label: 'Open Link in New Tab', click: () => openTab(helixUrl, { background: true, openerId: tab.id }) });
+    }
+    items.push({ label: 'Open Link in Browser', click: () => shell.openExternal(params.linkURL) });
     items.push({ label: 'Copy Link', click: () => clipboard.writeText(params.linkURL) });
     sep();
   }
@@ -369,6 +847,7 @@ function showContextMenu(params) {
     items.push({ label: 'Reload', click: () => runAction('reload') });
     sep();
     items.push({ label: 'Copy Page Link', click: () => runAction('copy') });
+    items.push({ label: 'Duplicate Tab', click: () => duplicateTab(tab.id) });
   }
 
   if (!app.isPackaged) {
@@ -380,12 +859,23 @@ function showContextMenu(params) {
   Menu.buildFromTemplate(items).popup({ window: mainWindow });
 }
 
-function openInNewWindow(url) {
-  // Opens through the page so it gets the same handling as a target=_blank link.
-  if (!pageView) return;
-  pageView.webContents
-    .executeJavaScript(`window.open(${JSON.stringify(url)}, '_blank')`, true)
-    .catch(() => {});
+function showTabMenu(id) {
+  const tab = tabById(id);
+  if (!tab || !mainWindow) return;
+  const at = tabs.indexOf(tab);
+  Menu.buildFromTemplate([
+    { label: 'New Tab', click: () => openTab(HELIX_URL, { index: at + 1 }) },
+    { type: 'separator' },
+    { label: 'Reload', click: () => { const wc = tabWC(tab); if (wc) wc.reload(); } },
+    { label: 'Duplicate', click: () => duplicateTab(tab.id) },
+    { label: 'Copy Link', click: () => clipboard.writeText(tabUrl(tab)) },
+    { type: 'separator' },
+    { label: 'Close Tab', click: () => closeTab(tab.id) },
+    { label: 'Close Other Tabs', enabled: tabs.length > 1, click: () => closeOtherTabs(tab.id) },
+    { label: 'Close Tabs to the Right', enabled: at < tabs.length - 1, click: () => closeTabsToTheRight(tab.id) },
+    { type: 'separator' },
+    { label: 'Reopen Closed Tab', enabled: closedTabs.length > 0, click: () => reopenClosedTab() },
+  ]).popup({ window: mainWindow });
 }
 
 // ---- Find in page ------------------------------------------------------------
@@ -397,26 +887,27 @@ function openFind() {
   pushToolbarState({ findOpen: true });
 }
 
-// findNext follows Electron's meaning: true = start a new search session,
-// false = move to the next/previous match of the current one.
 // Ask the page to open its smart search. The web app answers 'opened' when it
 // did, or 'find' when the search was already open (second Cmd+F means "find
 // in page", like Slack). Pages without it (sign-in, older web builds) fall back
 // to find in page.
 function smartSearchOrFind() {
-  if (!pageView || offlineView) return openFind();
-  pageView.webContents
+  const tab = activeTab();
+  const wc = tabWC(tab);
+  if (!wc || tab.offline) return openFind();
+  wc
     .executeJavaScript("window.helixSmartSearch && typeof window.helixSmartSearch.cmdF === 'function' ? window.helixSmartSearch.cmdF() : 'none'", true)
     .then((res) => {
-      if (res === 'opened') pageView && pageView.webContents.focus();
-      else openFind();
+      if (res === 'opened') { if (!wc.isDestroyed()) wc.focus(); } else openFind();
     })
     .catch(() => openFind());
 }
 
+// findNext follows Electron's meaning: true = start a new search session,
+// false = move to the next/previous match of the current one.
 function findInPage(text, forward = true, findNext = true) {
-  if (!pageView) return;
-  const page = pageView.webContents;
+  const page = activeWC();
+  if (!page) return;
   findText = text || '';
   if (!findText) {
     page.stopFindInPage('clearSelection');
@@ -432,10 +923,21 @@ function findAgain(forward) {
 }
 
 function closeFind() {
-  if (!pageView) return;
-  pageView.webContents.stopFindInPage('keepSelection');
+  const page = activeWC();
+  if (!page) return;
+  page.stopFindInPage('keepSelection');
   findText = '';
-  pageView.webContents.focus();
+  page.focus();
+}
+
+/** Switching away from a tab ends its search and closes the bar's find field. */
+function closeFindFor(tab) {
+  const wc = tabWC(tab);
+  if (wc) wc.stopFindInPage('keepSelection');
+  if (findText) {
+    findText = '';
+    pushToolbarState({ findClosed: true });
+  }
 }
 
 function navHistory(wc) {
@@ -452,25 +954,38 @@ function navHistory(wc) {
 let toolbarBackground = null;
 
 function pushToolbarState(extra) {
-  if (!mainWindow || !pageView || mainWindow.isDestroyed()) return;
-  const page = pageView.webContents;
-  const nav = navHistory(page);
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const tab = activeTab();
+  const page = tabWC(tab);
+  const nav = page ? navHistory(page) : { canGoBack: false, canGoForward: false };
   mainWindow.webContents.send('toolbar:state', {
     canGoBack: nav.canGoBack,
     canGoForward: nav.canGoForward,
-    loading: page.isLoading(),
+    loading: page ? page.isLoading() : false,
     // Chromium titles its error page with the failed host; say what it is.
-    title: offlineView ? 'Offline' : page.getTitle(),
+    title: tab && tab.offline ? 'Offline' : (page && page.getTitle()) || (tab && tab.title) || '',
     fullscreen: mainWindow.isFullScreen(),
     background: toolbarBackground,
+    tabs: tabs.map((t) => {
+      const wc = tabWC(t);
+      return {
+        id: t.id,
+        title: t.offline ? 'Offline' : (wc && wc.getTitle()) || t.title || '',
+        url: tabUrl(t),
+        loading: !!(wc && wc.isLoading()),
+        audible: t.audible,
+        active: t.id === activeTabId,
+      };
+    }),
     ...extra,
   });
 }
 
 // Read the page's background colour so the bar matches the active Helix theme.
 function syncToolbarBackground() {
-  if (!pageView) return;
-  pageView.webContents
+  const page = activeWC();
+  if (!page) return;
+  page
     .executeJavaScript('getComputedStyle(document.body).backgroundColor', false)
     .then((bg) => {
       if (typeof bg === 'string' && bg) {
@@ -482,8 +997,9 @@ function syncToolbarBackground() {
 }
 
 function runAction(action) {
-  if (!pageView) return;
-  const page = pageView.webContents;
+  const tab = activeTab();
+  const page = tabWC(tab);
+  if (!page) return;
   const nav = navHistory(page);
   switch (action) {
     case 'back':
@@ -507,7 +1023,7 @@ function runAction(action) {
         .catch(() => {});
       break;
     case 'retry':
-      retryOffline();
+      retryTab(tab);
       return;
     default:
       return;
@@ -532,13 +1048,46 @@ ipcMain.on('toolbar:find', (e, q) => {
 ipcMain.on('toolbar:find-close', (e) => {
   if (fromToolbar(e)) closeFind();
 });
-// Bring the window forward, e.g. when a Helix notification is clicked.
-ipcMain.on('helix:focus', (e) => {
-  if (pageView && e.sender === pageView.webContents) focusMainWindow();
-});
 ipcMain.on('toolbar:ready', (e) => {
-  if (!mainWindow || e.sender !== mainWindow.webContents) return;
+  if (!fromToolbar(e)) return;
   pushToolbarState();
+});
+// The tab strip in the top bar.
+ipcMain.on('tabs:activate', (e, id) => {
+  if (fromToolbar(e)) activateTab(Number(id));
+});
+ipcMain.on('tabs:close', (e, id) => {
+  if (fromToolbar(e)) closeTab(Number(id));
+});
+ipcMain.on('tabs:new', (e) => {
+  if (fromToolbar(e)) newTab();
+});
+ipcMain.on('tabs:move', (e, q) => {
+  if (fromToolbar(e) && q) moveTab(Number(q.id), Number(q.index));
+});
+ipcMain.on('tabs:menu', (e, id) => {
+  if (fromToolbar(e)) showTabMenu(Number(id));
+});
+
+// Bring the window forward, e.g. when a Helix notification is clicked. The
+// page that asks is the one the person wants to see, so its tab comes up too.
+ipcMain.on('helix:focus', (e) => {
+  const tab = tabForSender(e.sender);
+  if (!tab) return;
+  if (tab.id !== activeTabId) activateTab(tab.id);
+  focusMainWindow();
+});
+// Show this tab without taking focus from another app (an incoming call).
+ipcMain.on('tab:show', (e) => {
+  const tab = tabForSender(e.sender);
+  if (tab && tab.id !== activeTabId) activateTab(tab.id, { focus: !!mainWindow && mainWindow.isFocused() });
+});
+// Synchronous: is the asking page the tab on screen? Pages that are not tabs
+// (a popup window) count as on screen.
+ipcMain.on('tab:get-state', (e) => {
+  const tab = tabForSender(e.sender);
+  if (tab) tab.sentActive = tab.id === activeTabId;
+  e.returnValue = { active: tab ? tab.id === activeTabId : true };
 });
 
 function isExternal(url) {
@@ -587,8 +1136,14 @@ function setBadge(count) {
     }
   }
 }
-// Let the web app drive the badge explicitly via window.helix.setBadge(n).
-ipcMain.on('helix:set-badge', (_e, count) => setBadge(Number(count) || 0));
+// Let the web app drive the badge explicitly via window.helix.setBadge(n). The
+// Dock shows the count of the tab on screen.
+ipcMain.on('helix:set-badge', (e, count) => {
+  const tab = tabForSender(e.sender);
+  const n = Number(count) || 0;
+  if (tab) tab.badge = n;
+  if (!tab || tab.id === activeTabId) setBadge(n);
+});
 
 // Synchronous version lookup for the preload bridge (window.helix.version).
 ipcMain.on('helix:get-version', (e) => { e.returnValue = app.getVersion(); });
@@ -679,6 +1234,12 @@ function checkForUpdatesInteractive() {
   autoUpdater.checkForUpdates().catch(onError);
 }
 
+function deepLinkFromArgv(argv) {
+  // Windows/Linux pass the helix:// link as a command-line argument.
+  const arg = (argv || []).find((a) => typeof a === 'string' && a.startsWith(`${PROTOCOL}://`));
+  return arg ? deepLinkToUrl(arg) : null;
+}
+
 // ---- App lifecycle --------------------------------------------------------
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -699,7 +1260,8 @@ if (!gotLock) {
     // in argv; forward it to the running window.
     const link = (argv || []).find((a) => typeof a === 'string' && a.startsWith(`${PROTOCOL}://`));
     if (link) openDeepLink(link);
-    else focusMainWindow();
+    else if (mainWindow) focusMainWindow();
+    else createWindow();
   });
 
   app.whenReady().then(() => {
@@ -714,7 +1276,7 @@ if (!gotLock) {
     initAutoUpdates();
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      if (!mainWindow) createWindow();
     });
   });
 
@@ -725,14 +1287,13 @@ if (!gotLock) {
 }
 
 function setZoom(delta, reset) {
-  if (!pageView) return;
-  const page = pageView.webContents;
+  const page = activeWC();
+  if (!page) return;
   page.setZoomLevel(reset ? 0 : page.getZoomLevel() + delta);
 }
 
 // Minimal native menu: keeps Cmd+C/V/Z, reload, zoom, devtools, quit working.
 function buildMenu() {
-  const isMac = process.platform === 'darwin';
   const checkForUpdatesItem = { label: 'Check for Updates…', click: () => checkForUpdatesInteractive() };
   return Menu.buildFromTemplate([
     // Custom app menu (macOS) so we can add "Check for Updates…" next to About.
@@ -753,7 +1314,27 @@ function buildMenu() {
           ],
         }]
       : []),
-    { role: 'fileMenu' },
+    {
+      label: 'File',
+      submenu: [
+        { label: 'New Tab', accelerator: 'CmdOrCtrl+T', click: () => newTab() },
+        { label: 'Reopen Closed Tab', accelerator: 'Shift+CmdOrCtrl+T', click: () => reopenClosedTab() },
+        { type: 'separator' },
+        // Cmd+W closes the tab; on the last tab that closes the window. In a
+        // popup (the discovery deck's notes window) it closes the popup.
+        {
+          label: 'Close Tab',
+          accelerator: 'CmdOrCtrl+W',
+          click: (_item, win) => (win && win !== mainWindow ? win.close() : closeActiveTab()),
+        },
+        {
+          label: 'Close Window',
+          accelerator: 'Shift+CmdOrCtrl+W',
+          click: (_item, win) => { const target = win || mainWindow; if (target) target.close(); },
+        },
+        ...(isMac ? [] : [{ type: 'separator' }, { role: 'quit' }]),
+      ],
+    },
     {
       label: 'Edit',
       submenu: [
@@ -785,9 +1366,9 @@ function buildMenu() {
         { label: 'Forward', accelerator: 'CmdOrCtrl+]', click: () => runAction('forward') },
         { type: 'separator' },
         { label: 'Reload', accelerator: 'CmdOrCtrl+R', click: () => runAction('reload') },
-        { label: 'Force Reload', accelerator: 'Shift+CmdOrCtrl+R', click: () => pageView && pageView.webContents.reloadIgnoringCache() },
+        { label: 'Force Reload', accelerator: 'Shift+CmdOrCtrl+R', click: () => { const wc = activeWC(); if (wc) wc.reloadIgnoringCache(); } },
         { label: 'Copy Page Link', accelerator: 'Shift+CmdOrCtrl+L', click: () => runAction('copy') },
-        { label: 'Toggle Developer Tools', accelerator: isMac ? 'Alt+Cmd+I' : 'Ctrl+Shift+I', click: () => pageView && pageView.webContents.toggleDevTools() },
+        { label: 'Toggle Developer Tools', accelerator: isMac ? 'Alt+Cmd+I' : 'Ctrl+Shift+I', click: () => { const wc = activeWC(); if (wc) wc.toggleDevTools(); } },
         { type: 'separator' },
         { label: 'Actual Size', accelerator: 'CmdOrCtrl+0', click: () => setZoom(0, true) },
         { label: 'Zoom In', accelerator: 'CmdOrCtrl+=', click: () => setZoom(0.5) },
@@ -797,7 +1378,24 @@ function buildMenu() {
         { role: 'togglefullscreen' },
       ],
     },
-    { role: 'windowMenu' },
+    {
+      label: 'Tab',
+      // The switching shortcuts are handled in handleTabShortcut; the menu
+      // only shows them (registerAccelerator: false), so nothing fires twice.
+      submenu: [
+        { label: 'New Tab', accelerator: 'CmdOrCtrl+T', registerAccelerator: false, click: () => newTab() },
+        { label: 'Duplicate Tab', click: () => { if (activeTabId != null) duplicateTab(activeTabId); } },
+        { type: 'separator' },
+        { label: 'Select Next Tab', accelerator: 'Ctrl+Tab', registerAccelerator: false, click: () => cycleTab(1) },
+        { label: 'Select Previous Tab', accelerator: 'Ctrl+Shift+Tab', registerAccelerator: false, click: () => cycleTab(-1) },
+        { type: 'separator' },
+        { label: 'Close Other Tabs', click: () => { if (activeTabId != null) closeOtherTabs(activeTabId); } },
+        { label: 'Reopen Closed Tab', accelerator: 'Shift+CmdOrCtrl+T', registerAccelerator: false, click: () => reopenClosedTab() },
+      ],
+    },
+    // Not the stock Window menu on Windows/Linux: its Close takes Ctrl+W,
+    // which closes a tab here.
+    isMac ? { role: 'windowMenu' } : { label: 'Window', submenu: [{ role: 'minimize' }] },
     // Windows/Linux have no app menu, so surface updates under Help.
     { role: 'help', submenu: [checkForUpdatesItem] },
   ]);
