@@ -107,7 +107,22 @@ let mainWindow = null;
 // Height of the native top bar (toolbar.html). The macOS traffic lights are
 // centred inside it via trafficLightPosition.
 const TOOLBAR_HEIGHT = 40;
-const PAGE_BG = '#0b0b0f';
+
+// Helix's own canvas in its dark and light mode (web app: app/globals.css,
+// html.ov-app), and the mode Helix was last seen in. The window, the top bar
+// and the offline screen use it whenever there is no Helix page to look at.
+const HELIX_BG = { dark: 'rgb(17, 17, 19)', light: 'rgb(244, 244, 246)' };
+let helixTheme = 'dark';
+
+/** Remember the mode of the page whose background colour this is. */
+function rememberTheme(css) {
+  const m = /^rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?/.exec(css);
+  if (!m || Number(m[4] ?? 1) < 0.5) return;
+  const theme = (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) / 255 > 0.6 ? 'light' : 'dark';
+  if (theme === helixTheme) return;
+  helixTheme = theme;
+  scheduleSaveTabs();
+}
 
 function pageWebPreferences() {
   return {
@@ -120,6 +135,8 @@ function pageWebPreferences() {
 
 function createWindow() {
   const state = readWindowState();
+  helixTheme = readSavedTabs().theme;
+  toolbarBackground = HELIX_BG[helixTheme];
 
   mainWindow = new BrowserWindow({
     width: state.width,
@@ -128,7 +145,7 @@ function createWindow() {
     y: state.y,
     minWidth: 480,
     minHeight: 600,
-    backgroundColor: PAGE_BG,
+    backgroundColor: HELIX_BG[helixTheme],
     title: 'Helix',
     // macOS takes the Dock icon from the app bundle; this is the window/taskbar
     // icon on Windows and Linux, so it uses the edge-to-edge tile.
@@ -274,7 +291,7 @@ function createTabView(tab, adopt) {
   const view = adopt
     ? new WebContentsView({ webContents: adopt.webContents, webPreferences: adopt.webPreferences })
     : new WebContentsView({ webPreferences: pageWebPreferences() });
-  view.setBackgroundColor(PAGE_BG);
+  view.setBackgroundColor(HELIX_BG[helixTheme]);
   tab.view = view;
   tab.wcId = view.webContents.id;
   wirePage(tab);
@@ -515,7 +532,7 @@ function snapshotTabs() {
     const wc = tabWC(tab);
     list.push({ url, title: (wc && wc.getTitle()) || tab.title || '' });
   }
-  return { tabs: list, active };
+  return { tabs: list, active, theme: helixTheme };
 }
 
 function saveTabsNow() {
@@ -541,9 +558,9 @@ function readSavedTabs() {
     const list = (Array.isArray(saved.tabs) ? saved.tabs : [])
       .map((t) => ({ url: deepLinkToUrl(t && t.url), title: typeof (t && t.title) === 'string' ? t.title : '' }))
       .filter((t) => t.url);
-    return { tabs: list, active: Number(saved.active) || 0 };
+    return { tabs: list, active: Number(saved.active) || 0, theme: saved.theme === 'light' ? 'light' : 'dark' };
   } catch {
-    return { tabs: [], active: 0 };
+    return { tabs: [], active: 0, theme: 'dark' };
   }
 }
 
@@ -707,9 +724,19 @@ function wirePage(tab) {
 let offlineView = null;
 let offlineAttached = false;
 let offlineTimer = null;
+let offlineTheme = null;
 
 function ensureOfflineView() {
-  if (offlineView) return offlineView;
+  if (!offlineView) createOfflineView();
+  if (offlineTheme !== helixTheme) {
+    offlineTheme = helixTheme;
+    offlineView.setBackgroundColor(HELIX_BG[helixTheme]);
+    offlineView.webContents.loadFile(path.join(__dirname, 'offline.html'), { hash: `theme=${helixTheme}` });
+  }
+  return offlineView;
+}
+
+function createOfflineView() {
   offlineView = new WebContentsView({
     webPreferences: {
       preload: path.join(__dirname, 'toolbar-preload.js'),
@@ -718,10 +745,8 @@ function ensureOfflineView() {
       sandbox: true,
     },
   });
-  offlineView.setBackgroundColor(PAGE_BG);
+  offlineTheme = null;
   offlineView.webContents.on('before-input-event', handleTabShortcut);
-  offlineView.webContents.loadFile(path.join(__dirname, 'offline.html'));
-  return offlineView;
 }
 
 function syncOfflineOverlay() {
@@ -745,6 +770,7 @@ function setTabOffline(tab, url) {
     tab.offline = true;
     if (tab.id === activeTabId) {
       syncOfflineOverlay();
+      syncToolbarBackground();
       if (mainWindow) mainWindow.setTitle('Offline');
     }
     pushToolbarState();
@@ -866,7 +892,7 @@ function showTabMenu(id) {
   Menu.buildFromTemplate([
     { label: 'New Tab', click: () => openTab(HELIX_URL, { index: at + 1 }) },
     { type: 'separator' },
-    { label: 'Reload', click: () => { const wc = tabWC(tab); if (wc) wc.reload(); } },
+    { label: 'Reload', click: () => { const wc = tabWC(tab); if (wc && (tab.offline || net.isOnline())) wc.reload(); } },
     { label: 'Duplicate', click: () => duplicateTab(tab.id) },
     { label: 'Copy Link', click: () => clipboard.writeText(tabUrl(tab)) },
     { type: 'separator' },
@@ -983,15 +1009,22 @@ function pushToolbarState(extra) {
 
 // Read the page's background colour so the bar matches the active Helix theme.
 function syncToolbarBackground() {
-  const page = activeWC();
+  const tab = activeTab();
+  const page = tabWC(tab);
   if (!page) return;
+  if (tab.offline) {
+    // Under the offline screen is Chromium's error page: not Helix's colour.
+    toolbarBackground = HELIX_BG[helixTheme];
+    pushToolbarState();
+    return;
+  }
   page
     .executeJavaScript('getComputedStyle(document.body).backgroundColor', false)
     .then((bg) => {
-      if (typeof bg === 'string' && bg) {
-        toolbarBackground = bg;
-        pushToolbarState();
-      }
+      if (typeof bg !== 'string' || !bg || tab.offline) return;
+      toolbarBackground = bg;
+      rememberTheme(bg);
+      pushToolbarState();
     })
     .catch(() => {});
 }
@@ -1009,7 +1042,8 @@ function runAction(action) {
       if (nav.canGoForward) nav.goForward();
       break;
     case 'reload':
-      page.reload();
+      // Without a connection a reload would only take the open page away.
+      if (tab.offline || net.isOnline()) page.reload();
       break;
     case 'copy':
       clipboard.writeText(currentPageUrl());
