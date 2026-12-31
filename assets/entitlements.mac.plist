@@ -15,5 +15,8 @@
        getUserMedia to work (phone calls). -->
   <key>com.apple.security.device.audio-input</key>
   <true/>
+  <!-- Camera: the circle in a screen recording. -->
+  <key>com.apple.security.device.camera</key>
+  <true/>
 </dict>
 </plist>

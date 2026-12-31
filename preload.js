@@ -47,5 +47,7 @@ contextBridge.exposeInMainWorld('helix', {
   // From v1.2.0 the page can record the screen (getDisplayMedia works).
   // recording(true) while it does, so a hidden window keeps up.
   screen: true,
+  // From v1.3.0 the page may use the camera, too (its circle in a recording).
+  camera: true,
   recording: (on) => ipcRenderer.send('helix:recording', on === true),
 });

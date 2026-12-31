@@ -1146,7 +1146,13 @@ function isExternal(url) {
 function enableMediaPermissions() {
   const GRANT = new Set(['media', 'microphone', 'audioCapture', 'notifications']);
   const ses = session.defaultSession;
-  ses.setPermissionRequestHandler((_wc, permission, callback) => {
+  ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
+    // The camera of a screen recording: macOS asks the first time it is used,
+    // not when the app starts.
+    if (isMac && permission === 'media' && ((details && details.mediaTypes) || []).includes('video')) {
+      systemPreferences.askForMediaAccess('camera').then(callback, () => callback(false));
+      return;
+    }
     callback(GRANT.has(permission));
   });
   ses.setPermissionCheckHandler((_wc, permission) => GRANT.has(permission));
