@@ -9,7 +9,7 @@
 // change ships instantly with zero app update; electron-updater only matters
 // when THIS shell changes (Electron version, native behaviour below).
 
-const { app, BrowserWindow, WebContentsView, shell, Menu, nativeImage, ipcMain, session, systemPreferences, dialog, clipboard, net } = require('electron');
+const { app, BrowserWindow, WebContentsView, shell, Menu, nativeImage, ipcMain, session, systemPreferences, dialog, clipboard, net, desktopCapturer, screen } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const fs = require('fs');
@@ -1152,6 +1152,79 @@ function enableMediaPermissions() {
   ses.setPermissionCheckHandler((_wc, permission) => GRANT.has(permission));
 }
 
+// ---- Screen recording (Helix > Screen recordings) -------------------------
+// The page asks for the screen with getDisplayMedia(), which Electron refuses
+// unless the shell says what to show. On macOS 15 and later macOS asks with its
+// own picker, and needs no permission for it. Everywhere else a native menu
+// lists the screens and the open windows.
+function enableScreenRecording() {
+  session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
+    // Without a picture Electron refuses the request, and says so by throwing.
+    const answer = (source) => { try { callback(source ? { video: source } : {}); } catch { /* refused */ } };
+    let host = '';
+    try { host = new URL(request.securityOrigin).host; } catch { /* not a page */ }
+    if (host !== HELIX_HOST) return answer(null);
+    chooseSource().then(answer, () => answer(null));
+  }, { useSystemPicker: true });
+}
+
+/** The screen or window somebody picks from a menu, or null. */
+async function chooseSource() {
+  if (isMac && systemPreferences.getMediaAccessStatus('screen') === 'denied') {
+    await askForScreenAccess();
+    return null;
+  }
+  let sources;
+  try {
+    sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 64, height: 40 } });
+  } catch {
+    if (isMac) await askForScreenAccess();
+    return null;
+  }
+  const screens = sources.filter((s) => s.id.startsWith('screen:'));
+  const windows = sources.filter((s) => !s.id.startsWith('screen:') && s.name);
+  if (!screens.length && !windows.length) return null;
+  const here = mainWindow ? String(screen.getDisplayMatching(mainWindow.getBounds()).id) : '';
+  return new Promise((resolve) => {
+    let picked = null;
+    const item = (s, label) => ({
+      label,
+      icon: s.thumbnail && !s.thumbnail.isEmpty() ? s.thumbnail : undefined,
+      click: () => { picked = s; },
+    });
+    const name = (s, i) => (screens.length === 1 ? 'Entire screen' : `Screen ${i + 1}${s.display_id === here ? ' (this one)' : ''}`);
+    Menu.buildFromTemplate([
+      { label: 'What do you want to record?', enabled: false },
+      ...screens.map((s, i) => item(s, name(s, i))),
+      ...(windows.length ? [{ type: 'separator' }] : []),
+      ...windows.slice(0, 20).map((s) => item(s, s.name.length > 60 ? `${s.name.slice(0, 57)}...` : s.name)),
+    ]).popup({
+      window: mainWindow || undefined,
+      // The menu closes before the click arrives.
+      callback: () => setTimeout(() => resolve(picked), 100),
+    });
+  });
+}
+
+/** macOS before 15: the person has to allow it once in System Settings. */
+async function askForScreenAccess() {
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'info',
+    message: 'Allow Helix to record your screen',
+    detail: 'Turn on Helix under Privacy & Security, Screen Recording, then open Helix again.',
+    buttons: ['Open System Settings', 'Not now'],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response === 0) shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+}
+
+// While a tab records, its timers and its picture must not slow down when
+// Helix is behind another window: that is where people are while they record.
+ipcMain.on('helix:recording', (e, on) => {
+  if (tabForSender(e.sender)) e.sender.setBackgroundThrottling(!on);
+});
+
 function setBadge(count) {
   if (process.platform === 'darwin') {
     app.dock.setBadge(count > 0 ? String(count) : '');
@@ -1300,6 +1373,7 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     enableMediaPermissions();
+    enableScreenRecording();
     // macOS: obtain the OS mic grant up front (registers the app under System
     // Settings → Privacy → Microphone). No-op/instant once already granted.
     if (process.platform === 'darwin') {

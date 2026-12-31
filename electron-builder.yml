@@ -54,7 +54,8 @@ mac:
   entitlements: assets/entitlements.mac.plist
   entitlementsInherit: assets/entitlements.mac.plist
   extendInfo:
-    NSMicrophoneUsageDescription: Helix uses your microphone for phone calls.
+    NSMicrophoneUsageDescription: Helix uses your microphone for phone calls and screen recordings.
+    NSScreenCaptureUsageDescription: Helix records your screen when you start a screen recording.
   target:
     - target: dmg   # human download
       arch: [arm64, x64]
