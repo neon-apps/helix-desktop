@@ -44,4 +44,8 @@ contextBridge.exposeInMainWorld('helix', {
     isActive: () => tabActive,
     show: () => ipcRenderer.send('tab:show'),
   },
+  // From v1.2.0 the page can record the screen (getDisplayMedia works).
+  // recording(true) while it does, so a hidden window keeps up.
+  screen: true,
+  recording: (on) => ipcRenderer.send('helix:recording', on === true),
 });
